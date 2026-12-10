@@ -1,5 +1,7 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import path from "node:path";
+import type { Config } from "./config.js";
+import { hasExtension, matcher, walk } from "./walk.js";
 
 export interface Component {
   name: string;
@@ -9,25 +11,6 @@ export interface Component {
   summary: string | null;
   // Variant names when the file uses class-variance-authority (shadcn's way).
   variants: Record<string, string[]>;
-}
-
-const SOURCE = /\.(tsx|jsx|vue|svelte)$/;
-
-function walk(dir: string, out: string[] = []): string[] {
-  let entries: string[];
-  try {
-    entries = readdirSync(dir);
-  } catch {
-    return out;
-  }
-  for (const e of entries) {
-    if (e === "node_modules" || e.startsWith(".")) continue;
-    const p = path.join(dir, e);
-    const s = statSync(p);
-    if (s.isDirectory()) walk(p, out);
-    else if (SOURCE.test(e) && !/\.(test|spec|stories)\./.test(e)) out.push(p);
-  }
-  return out;
 }
 
 function exportsOf(src: string): string[] {
@@ -62,11 +45,19 @@ function variantsOf(src: string): Record<string, string[]> {
   return out;
 }
 
-export function readComponents(dir: string | null, root: string): Component[] {
+export function readComponents(config: Config): Component[] {
+  const { components: dir, root } = config;
   if (!dir) return [];
-  return walk(dir).map((file) => {
-    const src = readFileSync(file, "utf8");
-    const base = path.basename(file).replace(SOURCE, "");
+  const notUi = matcher(config.files.notUi);
+  const { files } = walk(config, [dir], (f) => hasExtension(f, config.files.components) && !notUi(path.relative(root, f), false));
+  return files.flatMap((file) => {
+    let src: string;
+    try {
+      src = readFileSync(file, "utf8");
+    } catch {
+      return [];
+    }
+    const base = path.basename(file, path.extname(file));
     return {
       name: base,
       file: path.relative(root, file),

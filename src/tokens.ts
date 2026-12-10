@@ -1,29 +1,36 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import postcss, { type Rule, type AtRule } from "postcss";
+import postcss, { type AtRule, type Rule } from "postcss";
+import { distance, isColor, parseColor } from "./color.js";
+import type { Config } from "./config.js";
+import type { Category } from "./defaults.js";
 
-export type Category = "color" | "spacing" | "radius" | "typography" | "shadow" | "motion" | "other";
+export type { Category };
 
 export interface Token {
   name: string;
+  // As written, e.g. "var(--blue-600)".
   value: string;
-  // Where it's set: ":root", ".dark", "@theme", or the selector it sits on.
+  // With every var() followed to the end, e.g. "oklch(0.55 0.2 260)".
+  resolved: string;
+  // Where it's set: ":root", ".dark", "@theme inline", or its selector.
   scope: string;
   category: Category;
   file: string;
 }
 
-const COLOR_VALUE = /^(#[0-9a-f]{3,8}\b|(rgb|rgba|hsl|hsla|oklch|oklab|lab|lch|color)\(|color-mix\()/i;
+export interface TokenRead {
+  tokens: Token[];
+  // Files that couldn't be read or parsed; the rest still load.
+  warnings: string[];
+}
 
-export function categorize(name: string, value: string): Category {
+export function categorize(name: string, value: string, config: Config): Category {
   const n = name.toLowerCase();
-  if (/(radius|rounded)/.test(n)) return "radius";
-  if (/(shadow|elevation)/.test(n)) return "shadow";
-  if (/(ease|duration|transition|motion|animation)/.test(n)) return "motion";
-  if (/(font|text|leading|line-height|tracking|letter|weight)/.test(n) && !COLOR_VALUE.test(value)) return "typography";
-  if (/(space|spacing|gap|gutter|padding|margin|size|width|height)/.test(n)) return "spacing";
-  if (COLOR_VALUE.test(value.trim()) || /(color|bg|background|foreground|border|ring|accent|primary|secondary|muted|destructive|surface|ink)/.test(n))
-    return "color";
+  for (const rule of config.tokens.categories) {
+    if (rule.colorValue && isColor(value)) return rule.category;
+    if (rule.names?.some((k) => n.includes(k.toLowerCase()))) return rule.category;
+  }
   return "other";
 }
 
@@ -32,80 +39,105 @@ function scopeOf(node: Rule | AtRule): string {
   return node.selector;
 }
 
-export function readTokens(files: string[], root: string): Token[] {
-  const tokens: Token[] = [];
+// Follow var(--x, fallback) to a final value. A token set in .dark looks
+// in .dark first, then in the root scopes; a loop stops where it started.
+function resolve(
+  value: string,
+  scope: string,
+  byScope: Map<string, Map<string, string>>,
+  rootish: (s: string) => boolean,
+  seen = new Set<string>(),
+): string {
+  return value.replace(/var\(\s*(--[\w-]+)\s*(?:,\s*([^()]*(?:\([^()]*\)[^()]*)*))?\)/g, (whole, name: string, fallback?: string) => {
+    if (seen.has(name)) return whole;
+    const scopes = [scope, ...[...byScope.keys()].filter((s) => s !== scope && rootish(s))];
+    for (const s of scopes) {
+      const hit = byScope.get(s)?.get(name);
+      if (hit !== undefined) return resolve(hit, s, byScope, rootish, new Set([...seen, name]));
+    }
+    return fallback !== undefined ? resolve(fallback.trim(), scope, byScope, rootish, seen) : whole;
+  });
+}
+
+export const rootScope = (config: Config) => (scope: string) => config.tokens.rootScopes.some((r) => scope.startsWith(r));
+
+export function readTokens(config: Config): TokenRead {
+  const { css: files, root } = config;
+  const rootish = rootScope(config);
+  const raw: Omit<Token, "resolved" | "category">[] = [];
+  const warnings: string[] = [];
   for (const file of files) {
+    const rel = path.relative(root, file);
     let css: string;
     try {
       css = readFileSync(file, "utf8");
     } catch {
+      warnings.push(`${rel}: couldn't be read`);
       continue;
     }
-    const ast = postcss.parse(css, { from: file });
-    ast.walkDecls(/^--/, (decl) => {
-      const parent = decl.parent as Rule | AtRule | undefined;
-      if (!parent || (parent.type !== "rule" && parent.type !== "atrule")) return;
-      tokens.push({
-        name: decl.prop,
-        value: decl.value.trim(),
-        scope: scopeOf(parent),
-        category: categorize(decl.prop, decl.value),
-        file: path.relative(root, file),
+    try {
+      postcss.parse(css, { from: file }).walkDecls(/^--/, (decl) => {
+        const parent = decl.parent as Rule | AtRule | undefined;
+        if (!parent || (parent.type !== "rule" && parent.type !== "atrule")) return;
+        raw.push({ name: decl.prop, value: decl.value.trim(), scope: scopeOf(parent), file: rel });
       });
-    });
+    } catch (e) {
+      const where = e && typeof e === "object" && "line" in e ? ` (line ${(e as { line: number }).line})` : "";
+      warnings.push(`${rel}: couldn't be parsed${where}, skipped`);
+    }
   }
-  return tokens;
+
+  const byScope = new Map<string, Map<string, string>>();
+  for (const t of raw) {
+    if (!byScope.has(t.scope)) byScope.set(t.scope, new Map());
+    byScope.get(t.scope)!.set(t.name, t.value);
+  }
+
+  const tokens = raw.map((t) => {
+    const resolved = resolve(t.value, t.scope, byScope, rootish);
+    return { ...t, resolved, category: categorize(t.name, resolved, config) };
+  });
+  return { tokens, warnings };
 }
 
-// Colours compared as numbers, so "#FFF", "#ffffff" and "rgb(255 255 255)"
-// count as the same value. Only the forms that can be read without a colour
-// library; anything else just doesn't match.
-export function toRgb(value: string): [number, number, number] | null {
-  const v = value.trim().toLowerCase();
-  const hex = v.match(/^#([0-9a-f]{3,8})$/);
-  if (hex) {
-    let h = hex[1];
-    if (h.length === 3 || h.length === 4) h = [...h.slice(0, 3)].map((c) => c + c).join("");
-    if (h.length !== 6 && h.length !== 8) return null;
-    return [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16)) as [number, number, number];
-  }
-  const rgb = v.match(/^rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)/);
-  if (rgb) return [Number(rgb[1]), Number(rgb[2]), Number(rgb[3])];
-  return null;
-}
-
-export function nearestColor(value: string, tokens: Token[]): { token: Token; distance: number } | null {
-  const rgb = toRgb(value);
-  if (!rgb) return null;
-  let best: { token: Token; distance: number } | null = null;
+// The colour token that looks most like a value. "exact" means you couldn't
+// tell them apart; anything past "near" isn't worth suggesting.
+export function nearestColor(value: string, tokens: Token[], config: Config): { token: Token; exact: boolean } | null {
+  const rootish = rootScope(config);
+  const lab = parseColor(value);
+  if (!lab) return null;
+  let best: { token: Token; d: number } | null = null;
   for (const t of tokens) {
     if (t.category !== "color") continue;
-    const other = toRgb(t.value);
+    const other = parseColor(t.resolved);
     if (!other) continue;
-    const d = Math.hypot(rgb[0] - other[0], rgb[1] - other[1], rgb[2] - other[2]);
-    if (!best || d < best.distance) best = { token: t, distance: d };
+    const d = distance(lab, other);
+    // Prefer a root token over a .dark one at the same distance.
+    if (!best || d < best.d - 1e-9 || (Math.abs(d - best.d) < 1e-9 && rootish(t.scope) && !rootish(best.token.scope)))
+      best = { token: t, d };
   }
-  return best;
+  if (!best || best.d > config.match.color) return null;
+  return { token: best.token, exact: best.d <= config.match.exactColor };
 }
 
 // Lengths in px, for matching "13px" or "0.75rem" against spacing tokens.
-export function toPx(value: string): number | null {
+export function toPx(value: string, remPx: number): number | null {
   const m = value.trim().match(/^(-?[\d.]+)(px|rem)?$/);
   if (!m) return null;
   const n = Number(m[1]);
-  return m[2] === "rem" ? n * 16 : n;
+  return m[2] === "rem" ? n * remPx : n;
 }
 
-export function nearestLength(value: string, tokens: Token[], categories: Category[]): Token | null {
-  const px = toPx(value);
+export function nearestLength(value: string, tokens: Token[], categories: Category[], config: Config): Token | null {
+  const px = toPx(value, config.match.remPx);
   if (px === null) return null;
   let best: { t: Token; d: number } | null = null;
   for (const t of tokens) {
     if (!categories.includes(t.category)) continue;
-    const other = toPx(t.value);
+    const other = toPx(t.resolved, config.match.remPx);
     if (other === null) continue;
     const d = Math.abs(px - other);
     if (!best || d < best.d) best = { t, d };
   }
-  return best && best.d <= 2 ? best.t : null;
+  return best && best.d <= config.match.lengthPx ? best.t : null;
 }

@@ -1,6 +1,6 @@
 {
   "name": "@mshwarma/design-system-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "An MCP server that teaches coding agents your design system: tokens, components, and an audit for hardcoded values.",
   "type": "module",
   "bin": {

@@ -4,42 +4,52 @@ import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { auditPaths, type Finding } from "./audit.js";
+import { auditPaths, auditSource, type AuditResult } from "./audit.js";
 import { findComponent, readComponents } from "./components.js";
-import { loadConfig } from "./config.js";
+import { CONFIG_FILE, loadConfig } from "./config.js";
 import { readTokens, type Category } from "./tokens.js";
+import { inside, within } from "./walk.js";
 
-const VERSION = "0.1.0";
+const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version as string;
 const argv = process.argv.slice(2);
 const config = loadConfig(argv);
 
 // Everything is read fresh on each call, so an edit to the stylesheet or a
 // component shows up without restarting the server.
-const tokens = () => readTokens(config.css, config.root);
-const components = () => readComponents(config.components, config.root);
+const tokens = () => readTokens(config);
+const components = () => readComponents(config);
 
 const text = (t: string) => ({ content: [{ type: "text" as const, text: t }] });
 const json = (v: unknown) => text(JSON.stringify(v, null, 2));
 
-function formatFindings(findings: Finding[]): string {
-  if (!findings.length) return "No hardcoded values found.";
-  return findings
-    .map((f) => `${f.file}:${f.line}  ${f.rule}  ${f.found}${f.suggest ? `  →  ${f.suggest}` : ""}\n  ${f.message}`)
-    .join("\n");
+function formatAudit({ findings, checked, notes }: AuditResult): string {
+  const head = findings.length
+    ? findings
+        .map((f) => `${f.file}:${f.line}  ${f.rule}  ${f.found}${f.suggest ? `  →  ${f.suggest}` : ""}\n  ${f.message}`)
+        .join("\n")
+    : "No hardcoded values found.";
+  const tail = [`Checked ${checked} file${checked === 1 ? "" : "s"}.`, ...notes];
+  return `${head}\n\n${tail.join("\n")}`;
 }
 
 // `design-system-mcp audit [paths…]` runs the audit once and exits, for CI
 // or a pre-commit hook: non-zero when anything is found.
 if (argv[0] === "audit") {
   const targets = argv.slice(1).filter((a, i, all) => !a.startsWith("--") && !all[i - 1]?.startsWith("--"));
-  const found = auditPaths(
-    targets.length ? targets.map((t) => path.resolve(config.root, t)) : config.scan,
-    tokens(),
-    config.root,
-    config.css,
+  const resolved = targets.map((t) => within(config.root, t));
+  const bad = resolved.filter((r): r is { error: string } => "error" in r);
+  if (bad.length) {
+    console.error(bad.map((b) => b.error).join("\n"));
+    process.exit(2);
+  }
+  const result = auditPaths(
+    targets.length ? resolved.map((r) => (r as { path: string }).path) : config.scan,
+    tokens().tokens,
+    config,
   );
-  console.log(formatFindings(found));
-  process.exit(found.length ? 1 : 0);
+  if (config.problems.length) console.error(config.problems.join("\n"));
+  console.log(formatAudit(result));
+  process.exit(result.findings.length ? 1 : 0);
 }
 
 const server = new McpServer({ name: "design-system", version: VERSION });
@@ -50,16 +60,20 @@ server.registerTool(
     description:
       "Where this project's design system lives (stylesheets, components folder, rules file) and how many tokens and components were found. Call first if other tools come back empty.",
   },
-  async () =>
-    json({
+  async () => {
+    const { tokens: list, warnings } = tokens();
+    return json({
       root: config.root,
       stylesheets: config.css.map((f) => path.relative(config.root, f)),
       components: config.components && path.relative(config.root, config.components),
       rules: config.rules && path.relative(config.root, config.rules),
-      tokens: tokens().length,
+      tokens: list.length,
       componentCount: components().length,
-      hint: "Paths are set with --css, --components, --rules and --root when the server is started.",
-    }),
+      warnings: [...config.problems, ...warnings],
+      settingsFrom: config.sources.length ? ["defaults", ...config.sources] : ["defaults"],
+      hint: `Every path, list and threshold can be changed in ${CONFIG_FILE} at the project root (or "designSystemMcp" in package.json); call the settings tool to see them.`,
+    });
+  },
 );
 
 server.registerTool(
@@ -76,11 +90,18 @@ server.registerTool(
     },
   },
   async ({ category, search }) => {
-    let list = tokens();
+    const { tokens: all, warnings } = tokens();
+    let list = all;
     if (category) list = list.filter((t) => t.category === (category as Category));
     if (search) list = list.filter((t) => t.name.toLowerCase().includes(search.toLowerCase()));
-    if (!list.length) return text(config.css.length ? "No tokens matched." : "No stylesheet found. Start the server with --css <path>.");
-    return json(list.map(({ name, value, scope, category }) => ({ name, value, scope, category })));
+    if (!list.length)
+      return text(
+        [config.css.length ? "No tokens matched." : "No stylesheet found. Start the server with --css <path>.", ...warnings].join("\n"),
+      );
+    const rows = list.map(({ name, value, resolved, scope, category }) =>
+      resolved === value ? { name, value, scope, category } : { name, value, resolved, scope, category },
+    );
+    return json(warnings.length ? { tokens: rows, warnings } : rows);
   },
 );
 
@@ -119,7 +140,9 @@ server.registerTool(
   async ({ name }) => {
     const c = findComponent(components(), name);
     if (!c) return text(`No component called "${name}". Call components to see what exists.`);
-    return text(`// ${c.file}\n${readFileSync(path.resolve(config.root, c.file), "utf8")}`);
+    const file = path.resolve(config.root, c.file);
+    if (!inside(config.root, file)) return text(`${c.file} is outside the project, so it wasn't read.`);
+    return text(`// ${c.file}\n${readFileSync(file, "utf8")}`);
   },
 );
 
@@ -137,13 +160,36 @@ server.registerTool(
     },
   },
   async ({ paths, code }) => {
-    const t = tokens();
+    const t = tokens().tokens;
     if (code) {
-      const { auditSource } = await import("./audit.js");
-      return text(formatFindings(auditSource("snippet.tsx", code, t, config.root)));
+      const findings = auditSource(path.join(config.root, "snippet.tsx"), code, t, config);
+      return text(formatAudit({ findings, checked: 1, notes: [] }));
     }
-    const targets = paths?.length ? paths.map((p) => path.resolve(config.root, p)) : config.scan;
-    return text(formatFindings(auditPaths(targets, t, config.root, config.css)));
+    const resolved = (paths ?? []).map((p) => within(config.root, p));
+    const bad = resolved.filter((r): r is { error: string } => "error" in r);
+    if (bad.length) return { ...text(bad.map((b) => b.error).join("\n")), isError: true };
+    const targets = paths?.length ? resolved.map((r) => (r as { path: string }).path) : config.scan;
+    return text(formatAudit(auditPaths(targets, t, config)));
+  },
+);
+
+server.registerTool(
+  "settings",
+  {
+    description: `The settings in force: where files are looked for, what's skipped, how tokens are sorted into kinds, how close a value must be to suggest a token, and which audit rules are on. Change them in ${CONFIG_FILE} at the project root.`,
+  },
+  async () => {
+    const { root, sources, problems, ...settings } = config;
+    const rel = (p: string) => path.relative(root, p) || ".";
+    return json({
+      ...settings,
+      css: settings.css.map(rel),
+      components: settings.components && rel(settings.components),
+      rules: settings.rules && rel(settings.rules),
+      scan: settings.scan.map(rel),
+      from: ["defaults", ...sources],
+      problems,
+    });
   },
 );
 

@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -8,8 +8,13 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 const bin = fileURLToPath(new URL("../dist/index.js", import.meta.url));
 const fixture = fileURLToPath(new URL("./fixture", import.meta.url));
 
+// Every server started is closed at the end, even after a failed assertion.
+const open = [];
+after(() => Promise.all(open.map((c) => c.close())));
+
 async function connect(args = []) {
   const client = new Client({ name: "test", version: "0" });
+  open.push(client);
   await client.connect(new StdioClientTransport({ command: process.execPath, args: [bin, "--root", fixture, ...args] }));
   return client;
 }
@@ -18,7 +23,7 @@ const call = async (c, name, args = {}) => (await c.callTool({ name, arguments: 
 test("lists every tool", async () => {
   const c = await connect();
   const { tools } = await c.listTools();
-  assert.deepEqual(tools.map((t) => t.name).sort(), ["audit", "component", "components", "info", "rules", "tokens"]);
+  assert.deepEqual(tools.map((t) => t.name).sort(), ["audit", "component", "components", "info", "rules", "settings", "tokens"]);
   await c.close();
 });
 
@@ -58,7 +63,7 @@ test("audit flags hardcoded values and suggests tokens", async () => {
   const out = await call(c, "audit", { paths: ["app"] });
   assert.match(out, /p-\[16px\].*var\(--space-4\)/);
   assert.match(out, /text-\[#275ba3\].*var\(--primary\)/);
-  assert.match(out, /#17181b.*closest is var\(--foreground\)/);
+  assert.match(out, /#1f2023.*closest is var\(--foreground\)/);
   assert.match(out, /padding: 8.*var\(--space-2\)/);
   assert.doesNotMatch(out, /#section/);
   assert.doesNotMatch(out, /width: "100/);

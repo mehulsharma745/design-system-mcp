@@ -1,34 +1,19 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { DEFAULTS, type Settings } from "./defaults.js";
 
-// Where a project keeps its design system. Every path can be passed on the
-// command line; anything left out is looked for in the usual places, a
-// shadcn-style layout first since that's the most common.
-export interface Config {
+// The settings in force for one project: the defaults, then package.json's
+// "designSystemMcp", then design-system-mcp.json (or --config), then the
+// path flags. Paths come out absolute, with anything not given found.
+export interface Config extends Settings {
   root: string;
-  css: string[];
-  components: string | null;
-  rules: string | null;
-  scan: string[];
+  // Where each override came from, for `info`.
+  sources: string[];
+  // Problems reading the settings themselves.
+  problems: string[];
 }
 
-const CSS_GUESSES = [
-  "src/app/globals.css",
-  "app/globals.css",
-  "src/styles/globals.css",
-  "styles/globals.css",
-  "src/index.css",
-  "src/styles/tokens.css",
-  "src/app/tokens.css",
-  "styles/tokens.css",
-  "tokens.css",
-];
-
-const COMPONENT_GUESSES = ["src/components/ui", "components/ui", "src/components", "components"];
-
-const RULES_GUESSES = ["DESIGN.md", "design.md", "docs/DESIGN.md", "docs/design-system.md"];
-
-const SCAN_GUESSES = ["src", "app", "components", "pages", "lib"];
+export const CONFIG_FILE = "design-system-mcp.json";
 
 function flag(argv: string[], name: string): string[] {
   const out: string[] = [];
@@ -40,47 +25,100 @@ function flag(argv: string[], name: string): string[] {
   return out;
 }
 
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+// Objects merge key by key; anything else (lists included) replaces.
+function merge<T>(base: T, over: unknown): T {
+  if (!isObject(base) || !isObject(over)) return (over === undefined ? base : over) as T;
+  const out: Record<string, unknown> = { ...base };
+  for (const [k, v] of Object.entries(over)) out[k] = k in out ? merge(out[k], v) : v;
+  return out as T;
+}
+
+function readJson(file: string): { value?: unknown; error?: string } {
+  try {
+    return { value: JSON.parse(readFileSync(file, "utf8")) };
+  } catch (e) {
+    return { error: `${file}: ${e instanceof Error ? e.message : "couldn't be read"}` };
+  }
+}
+
 // shadcn's components.json names the stylesheet and the ui alias.
 function fromShadcn(root: string): { css?: string; ui?: string } {
   const file = path.join(root, "components.json");
   if (!existsSync(file)) return {};
-  try {
-    const json = JSON.parse(readFileSync(file, "utf8"));
-    const css: string | undefined = json?.tailwind?.css;
-    const alias: string | undefined = json?.aliases?.ui ?? (json?.aliases?.components && `${json.aliases.components}/ui`);
-    // "@/components/ui" -> "components/ui", then under src/ if that's where it is.
-    let ui: string | undefined;
-    if (alias) {
-      const bare = alias.replace(/^[@~]\//, "");
-      ui = [path.join("src", bare), bare].find((p) => existsSync(path.join(root, p)));
-    }
-    return { css, ui };
-  } catch {
-    return {};
+  const { value } = readJson(file);
+  if (!isObject(value)) return {};
+  const tailwind = isObject(value.tailwind) ? value.tailwind : {};
+  const aliases = isObject(value.aliases) ? value.aliases : {};
+  const css = typeof tailwind.css === "string" ? tailwind.css : undefined;
+  const alias =
+    typeof aliases.ui === "string" ? aliases.ui : typeof aliases.components === "string" ? `${aliases.components}/ui` : undefined;
+  let ui: string | undefined;
+  if (alias) {
+    // "@/components/ui" -> "components/ui", under src/ if that's where it is.
+    const bare = alias.replace(/^[@~]\//, "");
+    ui = [path.join("src", bare), bare].find((p) => existsSync(path.join(root, p)));
   }
+  return { css, ui };
 }
 
 export function loadConfig(argv: string[], cwd = process.cwd()): Config {
   const root = path.resolve(cwd, flag(argv, "root")[0] ?? ".");
+  const sources: string[] = [];
+  const problems: string[] = [];
+  let s: Settings = DEFAULTS;
+
+  const pkg = path.join(root, "package.json");
+  if (existsSync(pkg)) {
+    const { value } = readJson(pkg);
+    if (isObject(value) && isObject(value.designSystemMcp)) {
+      s = merge(s, value.designSystemMcp);
+      sources.push('package.json "designSystemMcp"');
+    }
+  }
+
+  const configFlag = flag(argv, "config")[0];
+  const file = configFlag ? path.resolve(root, configFlag) : path.join(root, CONFIG_FILE);
+  if (existsSync(file)) {
+    const { value, error } = readJson(file);
+    if (error) problems.push(error);
+    else if (isObject(value)) {
+      s = merge(s, value);
+      sources.push(path.relative(root, file));
+    } else problems.push(`${path.relative(root, file)}: expected an object`);
+  } else if (configFlag) problems.push(`${configFlag} doesn't exist`);
+
   const at = (p: string) => path.resolve(root, p);
   const found = (list: string[]) => list.map(at).filter((p) => existsSync(p));
-  const shadcn = fromShadcn(root);
+  const shadcn = s.find.shadcn ? fromShadcn(root) : {};
 
   const cssFlags = flag(argv, "css");
   const css = cssFlags.length
     ? cssFlags.map(at)
-    : found([...(shadcn.css ? [shadcn.css] : []), ...CSS_GUESSES]).slice(0, 1);
+    : s.css.length
+      ? s.css.map(at)
+      : found([...(shadcn.css ? [shadcn.css] : []), ...s.find.css]).slice(0, 1);
 
-  const componentsFlag = flag(argv, "components")[0];
-  const components = componentsFlag
-    ? at(componentsFlag)
-    : found([...(shadcn.ui ? [shadcn.ui] : []), ...COMPONENT_GUESSES])[0] ?? null;
+  const componentsFlag = flag(argv, "components")[0] ?? s.components;
+  const components = componentsFlag ? at(componentsFlag) : (found([...(shadcn.ui ? [shadcn.ui] : []), ...s.find.components])[0] ?? null);
 
-  const rulesFlag = flag(argv, "rules")[0];
-  const rules = rulesFlag ? at(rulesFlag) : found(RULES_GUESSES)[0] ?? null;
+  const rulesFlag = flag(argv, "rules")[0] ?? s.rules;
+  const rules = rulesFlag ? at(rulesFlag) : (found(s.find.rules)[0] ?? null);
 
   const scanFlags = flag(argv, "scan");
-  const scan = scanFlags.length ? scanFlags.map(at) : found(SCAN_GUESSES);
+  const scanList = scanFlags.length ? scanFlags.map(at) : s.scan.length ? s.scan.map(at) : found(s.find.scan);
 
-  return { root, css: [...new Set(css)], components, rules, scan: scan.length ? scan : [root] };
+  if (argv.some((a) => /^--(css|components|rules|scan|root|config)(=|$)/.test(a))) sources.push("command-line flags");
+
+  return {
+    ...s,
+    root,
+    css: [...new Set(css)],
+    components,
+    rules,
+    scan: scanList.length ? scanList : [root],
+    sources,
+    problems,
+  };
 }

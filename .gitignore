@@ -1,3 +1,5 @@
 node_modules
 dist
 *.tgz
+test/modern/src/app/huge.ts
+test/modern/src/app/loop
