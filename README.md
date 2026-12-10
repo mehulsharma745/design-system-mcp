@@ -13,7 +13,7 @@ on its own.
 Claude Code:
 
 ```bash
-claude mcp add design-system -- npx -y @mehulsharma/design-system-mcp
+claude mcp add design-system -- npx -y @mshwarma/design-system-mcp
 ```
 
 Any MCP client, in `.mcp.json` at your project root:
@@ -23,7 +23,7 @@ Any MCP client, in `.mcp.json` at your project root:
   "mcpServers": {
     "design-system": {
       "command": "npx",
-      "args": ["-y", "@mehulsharma/design-system-mcp"]
+      "args": ["-y", "@mshwarma/design-system-mcp"]
     }
   }
 }
@@ -32,7 +32,7 @@ Any MCP client, in `.mcp.json` at your project root:
 If your files aren't in the usual places, say where:
 
 ```json
-"args": ["-y", "@mehulsharma/design-system-mcp",
+"args": ["-y", "@mshwarma/design-system-mcp",
          "--css", "src/styles/tokens.css",
          "--components", "src/components/ui",
          "--rules", "docs/DESIGN.md"]
@@ -62,7 +62,7 @@ Everything is read fresh on each call, so edits show up without a restart.
 ## In CI or a pre-commit hook
 
 ```bash
-npx -y @mehulsharma/design-system-mcp audit src
+npx -y @mshwarma/design-system-mcp audit src
 ```
 
 Prints each finding and exits non-zero when there are any.
