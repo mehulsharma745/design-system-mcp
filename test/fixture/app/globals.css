@@ -1,0 +1,15 @@
+:root {
+  --background: #ffffff;
+  --foreground: #17181a;
+  --primary: #275ba3;
+  --muted: #63676e;
+  --radius: 0.5rem;
+  --space-2: 8px;
+  --space-4: 16px;
+  --font-sans: "Inter", sans-serif;
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.dark {
+  --background: #0e191e;
+  --foreground: #f5f5f5;
+}
