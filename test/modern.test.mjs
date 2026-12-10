@@ -1,6 +1,6 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
-import { cpSync, lstatSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { cpSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,12 +14,17 @@ const modern = fileURLToPath(new URL("./modern", import.meta.url));
 // symlink pointing back up the tree that would loop a naive walk.
 const huge = path.join(modern, "src/app/huge.ts");
 const loop = path.join(modern, "src/app/loop");
+// Left out by the fixture's own .gitignore, so it can't be committed either.
+const generated = path.join(modern, "generated/out.ts");
 before(() => {
+  mkdirSync(path.dirname(generated), { recursive: true });
+  writeFileSync(generated, 'export const x = "#abcdef";\n');
   writeFileSync(huge, `export const c = "#000000";\n//${"x".repeat(600 * 1024)}\n`);
   if (!lstatSync(loop, { throwIfNoEntry: false })) symlinkSync("..", loop);
 });
 after(() => {
   rmSync(huge, { force: true });
+  rmSync(path.dirname(generated), { recursive: true, force: true });
   if (lstatSync(loop, { throwIfNoEntry: false })) unlinkSync(loop);
 });
 
