@@ -18,8 +18,19 @@
     "test": "npm run build && node --test test/*.test.mjs",
     "prepublishOnly": "npm test"
   },
-  "keywords": ["mcp", "design-system", "design-tokens", "claude", "shadcn"],
+  "keywords": [
+    "mcp",
+    "design-system",
+    "design-tokens",
+    "claude",
+    "shadcn"
+  ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mehulsharma745/design-system-mcp.git"
+  },
+  "homepage": "https://github.com/mehulsharma745/design-system-mcp#readme",
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.29.0",
     "postcss": "8.5.6",
